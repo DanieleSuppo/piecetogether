@@ -1,6 +1,7 @@
 """Development Core: durable acquisition and authorized semantic history."""
 
 import base64
+import fcntl
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ from typing import Any, ContextManager, Protocol, cast
 from uuid import uuid4
 
 from . import context, erasure, history, projections, references, retention, view
+from .application import ApplicationConflict, ApplicationDenied, ApplicationScope
 from .application_api import ApplicationApiConfig
 from .retention import ExpiryPolicy, RetentionPolicy
 from .artifact_store import ArtifactStore, LocalArtifactStore, StagedContent
@@ -650,6 +652,12 @@ class Core:
                     status TEXT NOT NULL,
                     UNIQUE(channel, sender, idempotency_key)
                 );
+                CREATE TABLE IF NOT EXISTS application_receipts (
+                    receipt_id TEXT PRIMARY KEY,
+                    communication_id TEXT NOT NULL UNIQUE REFERENCES turns(id),
+                    identity TEXT NOT NULL UNIQUE,
+                    grant_snapshot TEXT
+                );
                 CREATE TABLE IF NOT EXISTS deliveries (
                     id TEXT PRIMARY KEY, outbound TEXT NOT NULL
                 );
@@ -1024,6 +1032,83 @@ class Core:
             return content
 
     @retention.processing
+    def acquire_application(self, envelope: dict[str, str], scope: ApplicationScope) -> str:
+        """Persist a validated, authorized v1 envelope without interpreting it."""
+        if scope.contract_version != self.contract.version:
+            raise ApplicationDenied('application grant unavailable')
+        if self._contains_secret(envelope):
+            raise ValueError('credential-bearing evidence is not accepted')
+        source, sender, binding = envelope['source'], envelope['sender'], envelope['binding']
+        identity = json.dumps([scope.deployment, source, sender, envelope['idempotency_key']])
+        snapshot = scope.snapshot(source, sender, binding)
+        with connect(self.config.database) as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT r.*, t.inbound FROM application_receipts r JOIN turns t '
+                             'ON t.id=r.communication_id WHERE r.identity=?', (identity,)).fetchone()
+            if row:
+                retention.require_payload(db, row['communication_id'])
+                if json.loads(row['grant_snapshot'])[2] != binding:
+                    raise ApplicationConflict('application key conflict')
+                if row['grant_snapshot'] != snapshot:
+                    raise ApplicationDenied('application grant unavailable')
+                stored = json.loads(row['inbound'])
+                if any(stored[key] != envelope[key] for key in ('text', 'sent_at')):
+                    raise ApplicationConflict('application key conflict')
+                return str(row['receipt_id'])
+            receipt = self.identity_source.id()
+            inbound = Communication(self.identity_source.id(), 'application', sender, scope.actor_id,
+                                    'inbound', envelope['idempotency_key'], envelope['text'],
+                                    envelope['sent_at'], self.identity_source.now())
+            # The legacy channel tuple is not the application deduplication boundary.
+            db.execute("INSERT INTO turns (id, channel, sender, idempotency_key, inbound, status) "
+                       "VALUES (?, 'application', ?, ?, ?, 'pending')",
+                       (inbound.id, sender, receipt, json.dumps(asdict(inbound))))
+            db.execute('INSERT INTO application_receipts VALUES (?, ?, ?, ?)',
+                       (receipt, inbound.id, identity, snapshot))
+        return receipt
+
+    @retention.processing
+    def pending_applications(self) -> list[str]:
+        with connect(self.config.database) as db:
+            return [row[0] for row in db.execute(
+                "SELECT receipt_id FROM application_receipts JOIN turns ON turns.id=communication_id "
+                "WHERE status NOT IN ('completed', 'rejected') ORDER BY turns.rowid")]
+
+    @retention.processing
+    def process_application(
+        self, receipt_id: str, authorize: Callable[[str, str, str], ApplicationScope],
+        deliver: Callable[[Communication], bool],
+    ) -> dict[str, Any]:
+        # One local application worker per deployment. A process crash releases
+        # the fence; acquisition never waits on model or delivery work.
+        database = self.config.database.resolve()
+        descriptor = os.open(str(database) + '.application.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            with connect(database) as db:
+                row = db.execute('SELECT r.*, t.inbound FROM application_receipts r JOIN turns t '
+                                 'ON t.id=r.communication_id WHERE r.receipt_id=?', (receipt_id,)).fetchone()
+                if not row:
+                    raise ApplicationDenied('application grant unavailable')
+                retention.require_payload(db, row['communication_id'])
+                source, sender, binding, _ = json.loads(row['grant_snapshot'])
+                inbound = Communication(**json.loads(row['inbound']))
+
+            def reauthorize() -> ApplicationScope:
+                scope = authorize(source, sender, binding)
+                if (scope.contract_version != self.contract.version
+                        or scope.snapshot(source, sender, binding) != row['grant_snapshot']):
+                    raise ApplicationDenied('application grant unavailable')
+                return scope
+
+            reauthorize()
+            result = self._process(inbound, {}, reauthorize, deliver)
+        finally:
+            os.close(descriptor)
+        self._dispatch_events_after_commit()
+        return result
+
+    @retention.processing
     def accept_transport(self, payload: Any) -> dict[str, Any]:
         """Normalize through the configured first-party channel before durable ingress."""
         return self.accept(self.channel.normalize(payload))
@@ -1222,13 +1307,29 @@ class Core:
                             db.execute("INSERT INTO artifact_stages VALUES (?, ?, ?, ?, ?, ?, 'staged')",
                                        (inbound.id, attachment['id'], inbound.actor_id, staged_metadata.reference,
                                         staged_metadata.checksum, staged_metadata.size))
+        return self._process(inbound, attachment_content)
+
+    def _process(
+        self, inbound: Communication, attachment_content: dict[str, bytes],
+        reauthorize: Callable[[], ApplicationScope] | None = None,
+        deliver: Callable[[Communication], bool] | None = None,
+    ) -> dict[str, Any]:
         # Attempt-storage failure must not undo durable ingress.
         with connect(self.config.database) as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute(
-                "SELECT * FROM turns WHERE channel=? AND sender=? AND idempotency_key=?",
-                (inbound.channel, inbound.sender, inbound.idempotency_key),
-            ).fetchone()
+            if reauthorize:
+                row = db.execute("SELECT * FROM turns WHERE id=? AND channel='application'",
+                                 (inbound.id,)).fetchone()
+                # The worker fence proves no older application attempt is live.
+                # Preserve its evidence without blocking ordinary expiry forever.
+                db.execute("UPDATE processing_attempts SET status='superseded', "
+                           "trace=json_set(trace, '$.processing_outcome', 'superseded') "
+                           "WHERE communication_id=? AND status='processing'", (inbound.id,))
+            else:
+                row = db.execute(
+                    "SELECT * FROM turns WHERE channel=? AND sender=? AND idempotency_key=?",
+                    (inbound.channel, inbound.sender, inbound.idempotency_key),
+                ).fetchone()
             assert row is not None
             stored = json.loads(json.dumps(asdict(Communication(**json.loads(row['inbound'])))))
             incoming = json.loads(json.dumps(asdict(inbound)))
@@ -1243,6 +1344,7 @@ class Core:
             # The turn checkpoint and its commit must come from the same transaction.
             prior_commit = history.committed(db, row['id'])
         inbound = Communication(**stored)
+        attachments = inbound.attachments
         if attachments and not prior_commit:
             with connect(self.config.database) as db:
                 for attachment in attachments:
@@ -1275,6 +1377,13 @@ class Core:
         outbound = (
             Communication(**json.loads(row["outbound"])) if row["outbound"] else None
         )
+        # The application checkpoint atomically recorded validation and all
+        # semantic effects. Delivery may already have reached the local mailbox;
+        # never replace its ID or rerun interpretation after a lost acknowledgement.
+        delivery_only = bool(prior_commit or (reauthorize and outbound))
+        if reauthorize and outbound:
+            # Text-only delivery retries restore the immutable collection fields.
+            outbound = replace(outbound, attachments=(), references=())
         trace: dict[str, Any] = {
             "schema_version": context.TRACE_SCHEMA_VERSION,
             "policy_versions": dict(context.POLICY_VERSIONS),
@@ -1357,17 +1466,17 @@ class Core:
             with connect(self.config.database) as db:
                 db.execute('BEGIN')
                 # A changed read set needs fresh interpretation, not a terminal policy rejection.
-                if not prior_commit and pack is not None and not context.current(db, pack):
+                if not delivery_only and pack is not None and not context.current(db, pack):
                     validation = ValidationResult('stale', ('context_revision_changed',))
                 else:
-                    validation = (ValidationResult('accepted') if prior_commit else
+                    validation = (ValidationResult('accepted') if delivery_only else
                                   self._check_proposal(db, proposal, inbound))
-                if validation.outcome == 'accepted' and not prior_commit:
+                if validation.outcome == 'accepted' and not delivery_only:
                     if outbound is None and requests and preliminary.outcome != 'accepted':
                         validation = preliminary
                     else:
                         validation = context.check_disclosure(proposal, pack, asdict(inbound))
-            if (validation.outcome == "accepted" and not prior_commit and outbound is not None
+            if (validation.outcome == "accepted" and not delivery_only and outbound is not None
                     and outbound.text != context.response(proposal, asdict(inbound), pack)):
                 validation = ValidationResult("stale", ("grounding_exposure_changed",))
             trace["validation_result"] = validation.outcome
@@ -1407,9 +1516,12 @@ class Core:
                         thread_id=inbound.thread_id,
                         reply_to=inbound.id,
                     )
-                    prepare = getattr(self.channel, 'prepare', None)
-                    if callable(prepare):
-                        outbound = prepare(outbound, inbound)
+                    if reauthorize:
+                        outbound = replace(outbound, recipient=reauthorize().destination)
+                    else:
+                        prepare = getattr(self.channel, 'prepare', None)
+                        if callable(prepare):
+                            outbound = prepare(outbound, inbound)
             else:
                 outbound = None
                 trace["delivery_result"] = "not_attempted"
@@ -1445,6 +1557,7 @@ class Core:
                     outbound = Communication(**json.loads(checkpoint['outbound']))
                     status = "retryable"
                     prior_commit = raced_commit
+                    delivery_only = True
                     validation = ValidationResult("accepted")
                     if checkpoint['status'] == "completed":
                         trace['delivery_result'] = 'accepted'
@@ -1453,7 +1566,7 @@ class Core:
                         db.execute("UPDATE turns SET trace=? WHERE id=?", (_trace_json(db, trace, 'completed'), inbound.id))
                         _record_attempt(db, inbound.id, captured, checkpoint['outbound'], trace, 'completed')
                         return {"communication_id": inbound.id, "reply": outbound.text, "status": "completed"}
-                if not prior_commit and validation.outcome == "accepted":
+                if not delivery_only and validation.outcome == "accepted":
                     if pack is not None and not context.current(db, pack):
                         validation, semantic_commit = ValidationResult('stale', ('context_revision_changed',)), None
                     elif proposal.intent == 'semantic_commit' and not history.has_effect(proposal):
@@ -1481,7 +1594,7 @@ class Core:
                         trace["delivery_result"] = "not_attempted"
                         trace["finished_at"] = self.identity_source.now()
                         trace["duration_ms"] = round((monotonic() - started) * 1000, 3)
-                if validation.outcome == "accepted" and not prior_commit:
+                if validation.outcome == "accepted" and not delivery_only:
                     history.remember_concepts(db, proposal, inbound.actor_id)
                 encoded_outbound = json.dumps(asdict(outbound)) if outbound else None
                 db.execute(
@@ -1515,7 +1628,13 @@ class Core:
                 return {"communication_id": inbound.id, "reply": None, "status": status}
             if outbound is not None and not publication_pending:
                 stage = "channel"
-                delivery = self.channel.deliver(outbound)
+                delivery: bool | DeliveryResult
+                if reauthorize:
+                    if deliver is None or reauthorize().destination != outbound.recipient:
+                        raise ApplicationDenied('application destination unavailable')
+                    delivery = deliver(outbound)
+                else:
+                    delivery = self.channel.deliver(outbound)
                 accepted = delivery is True or delivery == 'success'
                 trace['delivery_result'] = ('accepted' if accepted else delivery
                                             if delivery in ('failure', 'indeterminate') else 'retryable')

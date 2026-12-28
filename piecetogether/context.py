@@ -9,6 +9,7 @@ from time import monotonic
 from typing import Any, Protocol
 
 from . import view
+from .application import grant, in_scope
 from .contracts import DomainContract, finite_number
 from .history import _candidate_supported, grounding_response, phrase_boundary, source_candidate
 from .proposals import (
@@ -316,23 +317,27 @@ def digest(value: str) -> str:
 
 def scope_revision(db: sqlite3.Connection, actor_id: str, communication_id: str) -> str:
     # Exposure/concept writes do not advance the semantic revision. Fence those too.
+    scope = grant(db, communication_id)
     values = [tuple(row) for row in db.execute(
         "SELECT g.id, i.id, t.id FROM exposed_groundings g JOIN pending_items i ON i.grounding_id=g.id "
-        "LEFT JOIN trusted_grounding_items t ON t.id=i.id WHERE g.actor_id=? AND g.communication_id!=? ORDER BY i.id",
-        (actor_id, communication_id))]
+        "LEFT JOIN trusted_grounding_items t ON t.id=i.id WHERE g.actor_id=? AND g.communication_id!=? "
+        f"AND {in_scope('g.communication_id')} ORDER BY i.id",
+        (actor_id, communication_id, scope))]
     concepts = [tuple(row) for row in db.execute(
         "SELECT name, communication_id FROM emergent_concepts "
-        "WHERE json_extract(record, '$.provenance.actor_id')=? AND communication_id!=? ORDER BY name, communication_id",
-        (actor_id, communication_id))]
+        "WHERE json_extract(record, '$.provenance.actor_id')=? AND communication_id!=? "
+        f"AND {in_scope('emergent_concepts.communication_id')} ORDER BY name, communication_id",
+        (actor_id, communication_id, scope))]
     communications = db.execute(
-        "SELECT count(*) FROM turns WHERE json_extract(inbound, '$.actor_id')=? AND status='completed' AND id!=?",
-        (actor_id, communication_id)).fetchone()[0]
+        "SELECT count(*) FROM turns WHERE json_extract(inbound, '$.actor_id')=? AND status='completed' AND id!=? "
+        f"AND {in_scope('turns.id')}", (actor_id, communication_id, scope)).fetchone()[0]
     return digest(encoded([values, concepts, communications]))
 
 
 def assemble(db: sqlite3.Connection, inbound: dict[str, Any], contract_version: str,
              config: SelectionConfig, contract: DomainContract) -> ContextPack:
     actor_id = inbound['actor_id']
+    scope = grant(db, inbound['id'])
     revision = db.execute('SELECT revision FROM semantic_state').fetchone()['revision']
     records: list[ContextRecord] = []
 
@@ -355,8 +360,9 @@ def assemble(db: sqlite3.Connection, inbound: dict[str, Any], contract_version: 
         "SELECT i.*, g.proposal, g.communication_id FROM pending_items i "
         "JOIN exposed_groundings g ON g.id=i.grounding_id "
         "LEFT JOIN trusted_grounding_items t ON t.id=i.id "
-        "WHERE g.actor_id=? AND g.contract_version=? AND t.id IS NULL ORDER BY i.rowid LIMIT ?",
-        (actor_id, contract_version, limit),
+        "WHERE g.actor_id=? AND g.contract_version=? AND t.id IS NULL "
+        f"AND {in_scope('g.communication_id')} ORDER BY i.rowid LIMIT ?",
+        (actor_id, contract_version, scope, limit),
     ).fetchall()
     targets = []
     for row in pending:
@@ -383,10 +389,11 @@ def assemble(db: sqlite3.Connection, inbound: dict[str, Any], contract_version: 
         add('canonical:' + name, 'canonical_concept', {'name': name, 'policy': policy}, name,
             mandatory=False, purposes=('disambiguation', 'grounding') if explicit else ())
 
+    record_source = "json_extract(record, '$.provenance.source_communication_id')"
     trusted = [json.loads(row['record']) for row in db.execute(
         "SELECT record FROM trusted_records WHERE kind != 'context_transition' "
         "AND json_extract(record, '$.provenance.actor_id')=? "
-        "ORDER BY rowid DESC LIMIT ?", (actor_id, limit))]
+        f"AND {in_scope(record_source)} ORDER BY rowid DESC LIMIT ?", (actor_id, scope, limit))]
     current_contexts = view.contexts(db)
     trusted = [current_contexts[record['id']] if record['kind'] == 'context' else record for record in trusted]
     by_id = {record['id']: record for record in trusted}
@@ -398,7 +405,7 @@ def assemble(db: sqlite3.Connection, inbound: dict[str, Any], contract_version: 
         explicit = record['id'] in inbound['text']
         add(record['id'], record['kind'], record, summary, mandatory=explicit,
             purposes=('continuity', 'disambiguation') if explicit else ())
-    artifact_records = [record for record in view.artifacts(db)
+    artifact_records = [] if scope else [record for record in view.artifacts(db)
                         if record.get('provenance', {}).get('actor_id') == actor_id
                         and 'artifact_type' in record]
     for record in reversed(artifact_records[-limit:]):
@@ -406,13 +413,14 @@ def assemble(db: sqlite3.Connection, inbound: dict[str, Any], contract_version: 
                                        'roles': record['roles'], 'attachment_id': record['attachment_id'],
                                        'availability': record['availability']},
             record['artifact_type'] + ' ' + record['attachment_id'])
+    target_source = "json_extract(t.record, '$.provenance.source_communication_id')"
     for row in db.execute(
         "SELECT r.id, r.record FROM reference_assertions r JOIN trusted_records t "
         "ON t.id=json_extract(r.record, '$.target_id') "
         "WHERE json_extract(t.record, '$.provenance.actor_id')=? "
         "AND NOT EXISTS (SELECT 1 FROM reference_assertions successor "
         "WHERE json_extract(successor.record, '$.supersedes_id')=r.id) "
-        "ORDER BY r.rowid DESC LIMIT ?", (actor_id, limit),
+        f"AND {in_scope(target_source)} ORDER BY r.rowid DESC LIMIT ?", (actor_id, scope, limit),
     ):
         record = json.loads(row['record'])
         # Provider trust grants internal reference use, not sender-facing disclosure.
@@ -420,7 +428,7 @@ def assemble(db: sqlite3.Connection, inbound: dict[str, Any], contract_version: 
             record['concept'] + ' ' + encoded(record['value']), mandatory=record['id'] in inbound['text'])
     for row in db.execute(
         "SELECT record FROM emergent_concepts WHERE json_extract(record, '$.provenance.actor_id')=? "
-        "ORDER BY rowid DESC LIMIT ?", (actor_id, limit),
+        f"AND {in_scope('emergent_concepts.communication_id')} ORDER BY rowid DESC LIMIT ?", (actor_id, scope, limit),
     ):
         record = json.loads(row['record'])
         explicit = phrase_boundary(inbound['text'], record['name'])
@@ -429,7 +437,7 @@ def assemble(db: sqlite3.Connection, inbound: dict[str, Any], contract_version: 
             purposes=('disambiguation', 'grounding') if explicit else ())
     for row in db.execute(
         "SELECT id, inbound, proposal FROM turns WHERE json_extract(inbound, '$.actor_id')=? "
-        "AND status='completed' ORDER BY rowid DESC LIMIT ?", (actor_id, limit),
+        f"AND status='completed' AND {in_scope('turns.id')} ORDER BY rowid DESC LIMIT ?", (actor_id, scope, limit),
     ):
         communication = json.loads(row['inbound'])
         structural = bool(inbound.get('thread_id') and inbound['thread_id'] == communication.get('thread_id'))

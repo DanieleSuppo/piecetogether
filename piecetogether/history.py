@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from . import retention, view
+from .application import grant, in_scope
 from .contracts import DomainContract
 from .proposals import (
     ArtifactOperation,
@@ -121,16 +122,20 @@ def initialize(db: sqlite3.Connection, contract: DomainContract) -> None:
                (contract.version,))
 
 
-def targets(db: sqlite3.Connection) -> dict[str, str]:
+def targets(db: sqlite3.Connection, scope: str | None) -> dict[str, str]:
     result = {}
-    for row in db.execute("SELECT id, kind, record FROM trusted_records WHERE kind != 'context_transition'"):
+    source = "json_extract(record, '$.provenance.source_communication_id')"
+    for row in db.execute("SELECT id, kind, record FROM trusted_records WHERE kind != 'context_transition' "
+                          f"AND {in_scope(source)}", (scope,)):
         result[row['id']] = (json.loads(row['record'])['entity_type']
                              if row['kind'] == 'entity' else '$' + row['kind'])
     return result
 
 
-def concept_names(db: sqlite3.Connection) -> set[str]:
-    return {row['name'] for row in db.execute("SELECT DISTINCT name FROM emergent_concepts")}
+def concept_names(db: sqlite3.Connection, scope: str | None) -> set[str]:
+    return {row['name'] for row in db.execute(
+        f"SELECT DISTINCT name FROM emergent_concepts WHERE {in_scope('emergent_concepts.communication_id')}",
+        (scope,))}
 
 
 def artifact_binding(
@@ -226,7 +231,7 @@ def expose(
     for resolution in proposal.operations:
         if not isinstance(resolution, GroundingResolutionOperation) or resolution.outcome != 'corrected':
             continue
-        pending = pending_candidate(db, resolution.item_id)
+        pending = pending_candidate(db, resolution.item_id, grant(db, proposal.communication_id))
         if pending is None:
             continue
         row, _, candidate = pending
@@ -255,11 +260,12 @@ def source_candidate(source: SemanticProposal, candidate_id: str) -> CandidateOp
 
 
 def pending_candidate(
-    db: sqlite3.Connection, item_id: str,
+    db: sqlite3.Connection, item_id: str, scope: str | None,
 ) -> tuple[sqlite3.Row, SemanticProposal, CandidateOperation] | None:
     row = db.execute(
         "SELECT i.*, g.communication_id, g.actor_id, g.contract_version, g.exposed_at, g.proposal "
-        "FROM pending_items i JOIN exposed_groundings g ON g.id=i.grounding_id WHERE i.id=?", (item_id,),
+        "FROM pending_items i JOIN exposed_groundings g ON g.id=i.grounding_id "
+        f"WHERE i.id=? AND {in_scope('g.communication_id')}", (item_id, scope),
     ).fetchone()
     if row is None:
         return None
@@ -374,14 +380,14 @@ def _explicit_acceptance_supported(candidate: CandidateOperation,
 
 
 def _target_unique(db: sqlite3.Connection, actor_id: str, contract_version: str,
-                   span: str) -> bool:
+                   span: str, scope: str | None) -> bool:
     matches = 0
     rows = db.execute(
         "SELECT i.candidate_id, g.proposal FROM pending_items i "
         "JOIN exposed_groundings g ON g.id=i.grounding_id "
         "LEFT JOIN trusted_grounding_items t ON t.id=i.id "
-        "WHERE g.actor_id=? AND g.contract_version=? AND t.id IS NULL",
-        (actor_id, contract_version),
+        f"WHERE g.actor_id=? AND g.contract_version=? AND t.id IS NULL AND {in_scope('g.communication_id')}",
+        (actor_id, contract_version, scope),
     )
     for row in rows:
         source = SemanticProposal.from_dict(json.loads(row['proposal']))
@@ -400,12 +406,15 @@ def check(
     db: sqlite3.Connection, proposal: SemanticProposal, inbound: dict[str, Any],
     contract: DomainContract,
 ) -> ValidationResult:
-    available = targets(db)
+    scope = grant(db, inbound['id'])
+    if scope == '' or (inbound['channel'] == 'application') != (scope is not None):
+        return ValidationResult('rejected', ('context_scope_not_allowed',))
+    available = targets(db, scope)
     if isinstance(proposal, SemanticProposal) and proposal.intent == 'semantic_commit':
         pending_resolutions = [
             (operation, *pending)
             for operation in proposal.operations if isinstance(operation, GroundingResolutionOperation)
-            if (pending := pending_candidate(db, operation.item_id)) is not None
+            if (pending := pending_candidate(db, operation.item_id, scope)) is not None
         ]
         accepted_targets = {
             (row['grounding_id'], candidate.id)
@@ -430,9 +439,15 @@ def check(
             ).fetchone() is not None
             if operation.outcome == 'corrected' or target_is_trusted or binding in accepted_targets:
                 available[candidate.target_id] = target_type
-    result = validate(proposal, inbound['id'], contract, available, concept_names(db))
+    result = validate(proposal, inbound['id'], contract, available, concept_names(db, scope))
     if result.outcome != 'accepted':
         return result
+    # Application grants describe opaque boundaries, not permission to create
+    # or change trusted Context membership or access transport Artifacts.
+    if scope and any(isinstance(op, (ContextOperation, ArtifactOperation))
+                     or isinstance(op, ClaimOperation) and op.artifact_id is not None
+                     for op in proposal.operations):
+        return ValidationResult('rejected', ('context_scope_not_allowed',))
     deleting = {op.id for op in proposal.operations if isinstance(op, ArtifactOperation) and op.action == 'delete'}
     for proposal_operation in proposal.operations:
         if (isinstance(proposal_operation, ArtifactOperation) and proposal.intent == 'semantic_commit'
@@ -513,7 +528,7 @@ def check(
     if len(resolution_ids) != len(set(resolution_ids)):
         return ValidationResult('rejected', ('duplicate_grounding_resolution',))
     for operation in resolutions:
-        pending = pending_candidate(db, operation.item_id)
+        pending = pending_candidate(db, operation.item_id, scope)
         if pending is None:
             return ValidationResult('rejected', ('grounding_item_unavailable',))
         row, source, candidate = pending
@@ -556,7 +571,7 @@ def check(
                 and (not span or span.casefold() not in inbound['text'].casefold())):
             return ValidationResult('rejected', ('grounding_evidence_span_required',))
         evidence = span or ''
-        if (span or delayed) and not _target_unique(db, inbound['actor_id'], contract.version, evidence):
+        if (span or delayed) and not _target_unique(db, inbound['actor_id'], contract.version, evidence, scope):
             return ValidationResult('rejected', ('grounding_target_ambiguous',))
         if operation.acceptance_mode == 'implicit':
             if (operation.outcome == 'accepted' and (
@@ -654,6 +669,7 @@ def commit(
     result = check(db, proposal, inbound, contract)
     if result.outcome != 'accepted' or proposal.intent != 'semantic_commit':
         return result, None
+    scope = grant(db, inbound['id'])
     records: dict[tuple[str, str], dict[str, Any]] = {}
     items: list[dict[str, Any]] = []
     sources: dict[str, SemanticProposal] = {}
@@ -668,17 +684,17 @@ def commit(
                 'contract_version': contract.version, 'committed_at': timestamp}
     for operation in (op for op in proposal.operations if isinstance(op, GroundingResolutionOperation)
                       and op.outcome != 'pending'):
-        pending = pending_candidate(db, operation.item_id)
+        pending = pending_candidate(db, operation.item_id, scope)
         assert pending is not None
         row, source, candidate = pending
-        source_targets = targets(db)
+        source_targets = targets(db, scope)
         for source_operation in source.operations:
             if not isinstance(source_operation, ClaimOperation):
                 continue
             binding_target = bound_target(db, row['grounding_id'], source_operation)
             if binding_target is not None and binding_target[0][0] != row['grounding_id']:
                 source_targets[source_operation.target_id] = binding_target[1]
-        result = validate(source, row['communication_id'], contract, source_targets, concept_names(db))
+        result = validate(source, row['communication_id'], contract, source_targets, concept_names(db, scope))
         if result.outcome != 'accepted':
             return result, None
         sources[row['grounding_id']] = source
@@ -752,10 +768,11 @@ def commit(
             publications.append({'artifact_id': artifact_id, 'attachment_id': artifact_operation.id,
                                  'stage_ref': staged['stage_ref'], 'checksum': staged['checksum'], 'size': staged['size']})
 
+    existing = targets(db, scope)
     mapping = {(row['grounding_id'], row['candidate_id']): row['id'] for row in db.execute(
-        "SELECT id, grounding_id, candidate_id FROM trusted_records WHERE kind != 'context_transition'")}
+        "SELECT id, grounding_id, candidate_id FROM trusted_records WHERE kind != 'context_transition'")
+        if row['id'] in existing}
     mapping.update({key: record['id'] for key, record in records.items() if record['kind'] != 'context_transition'})
-    existing = targets(db)
 
     def resolve(grounding_id: str, candidate_id: str) -> str | None:
         return mapping.get((grounding_id, candidate_id),
@@ -877,7 +894,7 @@ def commit(
     affected += [endpoint for relation in relationships for endpoint in (relation['source_id'], relation['target_id'])]
     affected += [entity_id for record in records.values() if record['kind'] == 'context'
                  for entity_id in record['entity_ids']]
-    known = targets(db)
+    known = targets(db, scope)
     artifact_ids = {row['id'] for row in db.execute('SELECT id FROM trusted_artifacts')}
     for affected_id in affected:
         if affected_id in artifact_ids:

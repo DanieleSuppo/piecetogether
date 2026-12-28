@@ -30,6 +30,7 @@ _RUNTIME_TABLES = {
     'view_access': 'singleton withheld',
     'processing_attempts': 'communication_id attempt proposal outbound trace status',
     'deliveries': 'id outbound',
+    'application_receipts': 'receipt_id communication_id identity grant_snapshot',
     'turns': 'id channel sender idempotency_key inbound proposal outbound trace status',
     'trusted_records': 'id kind record grounding_id candidate_id',
     'reference_assertions': 'id record', 'reference_commits': 'id record',

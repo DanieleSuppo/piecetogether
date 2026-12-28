@@ -220,7 +220,7 @@ def apply(db: sqlite3.Connection, policy: RetentionPolicy) -> dict[str, str]:
         # and local sink copies. Bytes are deliberately outside this transaction.
         tables = (
             'record_expiry', 'view_access',
-            'processing_attempts', 'deliveries', 'turns', 'semantic_commits',
+            'processing_attempts', 'deliveries', 'application_receipts', 'turns', 'semantic_commits',
             'trusted_records', 'reference_assertions', 'reference_commits',
             'trusted_relationships', 'trusted_groundings', 'trusted_grounding_items',
             'exposed_groundings', 'pending_items', 'candidate_target_bindings',
@@ -296,7 +296,7 @@ def _references(db: sqlite3.Connection) -> dict[str, set[str | None]]:
     owners = {json.loads(row['outbound'])['id']: row['id'] for row in db.execute(
         'SELECT id, outbound FROM turns WHERE outbound IS NOT NULL')}
     tables = (
-        'turns', 'processing_attempts', 'deliveries', 'semantic_commits', 'trusted_records',
+        'turns', 'processing_attempts', 'deliveries', 'application_receipts', 'semantic_commits', 'trusted_records',
         'reference_assertions', 'reference_commits', 'trusted_relationships', 'trusted_groundings',
         'trusted_grounding_items', 'exposed_groundings', 'pending_items', 'candidate_target_bindings',
         'semantic_outbox', 'emergent_concepts', 'artifact_ingress', 'artifact_stages',
@@ -310,13 +310,13 @@ def _references(db: sqlite3.Connection) -> dict[str, set[str | None]]:
             continue
         for row in db.execute(f'SELECT * FROM {table}'):
             owner = (row['id'] if table == 'turns' else row['communication_id']
-                     if table == 'processing_attempts' else owners.get(row['id'])
+                     if table in ('processing_attempts', 'application_receipts') else owners.get(row['id'])
                      if table == 'deliveries' else None)
             for name in row.keys():
                 value = row[name]
                 if value is None:
                     continue
-                if name in ('inbound', 'outbound', 'proposal', 'trace', 'record'):
+                if name in ('inbound', 'outbound', 'proposal', 'trace', 'record', 'identity', 'grant_snapshot'):
                     value = json.loads(value)
                 for identifier in _strings(value):
                     result.setdefault(identifier, set()).add(owner)
@@ -393,7 +393,7 @@ def expire(db: sqlite3.Connection, policy: ExpiryPolicy, reference: datetime) ->
             continue
         outbound_id = json.loads(row['outbound'])['id'] if row['outbound'] else None
         identifiers = {row['id']} | ({outbound_id} if outbound_id else set())
-        protected = (row['status'] != 'completed' or row['channel'] != 'development' or obligations
+        protected = (row['status'] != 'completed' or row['channel'] not in ('development', 'application') or obligations
                      or reference - activity[row['id']] < timedelta(days=policy.communication_days)
                      or any(owner != row['id'] for identifier in identifiers
                             for owner in references.get(identifier, set()))
@@ -407,6 +407,8 @@ def expire(db: sqlite3.Connection, policy: ExpiryPolicy, reference: datetime) ->
         db.execute('DELETE FROM processing_attempts WHERE communication_id=?', (row['id'],))
         if outbound_id:
             db.execute('DELETE FROM deliveries WHERE id=?', (outbound_id,))
+        if row['channel'] == 'application':
+            db.execute('UPDATE application_receipts SET grant_snapshot=NULL WHERE communication_id=?', (row['id'],))
         db.execute("UPDATE turns SET inbound='{}', outbound=NULL, proposal=NULL, trace=NULL WHERE id=?", (row['id'],))
         db.execute('INSERT INTO record_expiry VALUES (?, 1, 1, ?) '
                    'ON CONFLICT(communication_id) DO UPDATE SET trace_expired=1, payload_expired=1',

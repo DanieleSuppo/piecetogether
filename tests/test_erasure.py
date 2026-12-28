@@ -252,7 +252,8 @@ class ErasureTests(unittest.TestCase):
             token = db.execute('SELECT token FROM artifact_store_owner').fetchone()[0]
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             runtime = tables - {'artifact_store_owner', 'erasure_jobs', 'erasure_state', 'erasure_control'}
-            self.assertEqual(len(runtime), 33)
+            self.assertEqual(len(runtime), 34)
+            self.assertIn('application_receipts', runtime)
             for table in runtime:
                 columns = db.execute(f'PRAGMA table_info({table})').fetchall()
                 values = []
