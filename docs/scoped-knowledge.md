@@ -8,7 +8,7 @@ Provide authorized per-partition snapshots, scoped changes, exposed pending item
 
 A service-authenticated request includes a current partition authorization, generation, permitted fields and optional cursor. Actor-only filtering is insufficient. Resolve a consistent snapshot with a trusted revision, separate pending revision and watermark. Re-authorize referenced targets and each page. Reject the entire affected projection on mixed references. Preserve the existing trusted-only State API contract. Keep internal working candidates and evaluation traces private.
 
-A trusted item carries stable item ID, concept, value, context reference, status, source reference, source channel and date, applicable acceptance reference, conflicts, supersession links and availability. A separate collection is limited to already exposed unresolved items allowed by policy. No new inferred content in either view. Support minimal redacted excerpts or previews only under specific permission and while evidence is available. Recheck authorization on fetch.
+A trusted item carries stable item ID, concept, value, context reference, status, source reference, source channel and date, applicable acceptance reference and optional acceptance channel without access to the original message, conflicts, supersession links and availability. A separate collection is limited to already exposed unresolved items allowed by policy. No new inferred content in either view. Support minimal redacted excerpts or previews only under specific permission and while evidence is available. Recheck authorization on fetch.
 
 ## Recovery fixtures
 
