@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from .application_api import ApplicationApiServer
+from .ingress import IngressServer
 from .core import Bootstrap, Core
 from .retention import RetentionBusy, RetentionUnavailable
 from .email_channel import EmailAcquisitionWorker, EmailChannel, ImapTransport, MAX_EMAIL_BYTES
@@ -26,6 +27,7 @@ def main() -> int:
         "--serve-api", action="store_true", help="serve the configured application API"
     )
     mode.add_argument('--receive-email', action='store_true', help='receive one MIME Email from stdin')
+    mode.add_argument('--serve-ingress', action='store_true', help='receive authenticated local application text')
     mode.add_argument('--serve-email', action='store_true', help='poll the configured IMAP mailbox')
     mode.add_argument('--serve-telegram', action='store_true', help='poll the configured Telegram bot')
     args = parser.parse_args()
@@ -40,6 +42,16 @@ def main() -> int:
         except (KeyError, sqlite3.Error, RetentionBusy, RetentionUnavailable):
             print("Communication unavailable.", file=sys.stderr)
             return 1
+        return 0
+    if args.serve_ingress:
+        try:
+            with IngressServer(core) as server:
+                server.serve_forever()
+        except (ValueError, OSError, sqlite3.Error, RetentionBusy, RetentionUnavailable):
+            print("Invalid or unavailable application ingress configuration/state.", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 0
         return 0
     if args.serve_api:
         try:
