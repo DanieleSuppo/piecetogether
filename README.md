@@ -747,7 +747,7 @@ The delivery record in [#32](https://github.com/DanieleSuppo/piecetogether/issue
 
 ### Next product milestone
 
-The next Core change is [#34](https://github.com/DanieleSuppo/piecetogether/issues/34). The [application text ingress proposal](docs/application-ingress.md) defines a narrowly scoped channel for an application with verified senders. Existing HTTP state and event reads stay read-only. The proposed channel is not implemented.
+An application that already verifies its senders can opt into [application text ingress v1](docs/application-ingress.md). Run `python3 -m piecetogether --config deployment.json --serve-ingress` for the separate loopback listener. See [configuration, replay and verification](docs/issue34-delivery.md). The [Application State API](docs/application-api.md) remains read-only.
 
 The separate Interior Design / Renovation reference application remains a useful demonstration with its own Domain Contract and UI. Its repository, product design and live provider setup are independent of this Core change. Keep domain entities out of the generic service.
 
@@ -1131,6 +1131,6 @@ The tests use the Core service boundary and deterministic adapters with temporar
 Use the installed Matt Pocock skills and this repository's existing GitHub Issues tracker ([AGENTS.md](AGENTS.md), [issue-tracker configuration](docs/agents/issue-tracker.md), [domain guidance](docs/agents/domain.md)). Read [docs/PRD.md](docs/PRD.md), the completed [Core SPEC #12](https://github.com/DanieleSuppo/piecetogether/issues/12) and relevant delivery documents. This section gives a handoff, not new skill instructions.
 
 - **Completed:** discovery and PRD -> `/wayfinder` map #1 and decisions #2-#11 -> technical SPEC #12 -> `to-tickets` (#13-#31) -> standard ticket implementation and verification. Core SPEC #12 and maintenance #32 are closed.
-- **Now (2026-12-19):** implement [#34](https://github.com/DanieleSuppo/piecetogether/issues/34) using the [application text ingress proposal](docs/application-ingress.md) and deterministic local delivery. Keep the completed Core SPEC closed. A separate reference application is not a prerequisite.
+- **Application ingress:** [#34](https://github.com/DanieleSuppo/piecetogether/issues/34) adds [scoped text acquisition and deterministic local delivery](docs/issue34-delivery.md). Keep the completed Core SPEC closed. A separate reference application is not a prerequisite.
 - **Integration and release:** once a controlled deployment is authorized and configured, test actual provider and Email/Telegram behavior, Core Grounding, correction, Artifact supersession, provenance and API events; document gaps before claiming live quality or release readiness. These operational tests are not retroactive acceptance gates for the already closed SPEC.
 - **Optional:** [Jev adoption #33](https://github.com/DanieleSuppo/piecetogether/issues/33) requires a concrete deployment and separate owner-approved evidence and spend authorization; keep deterministic selection enabled until it passes. Do not spend or run new experiments as part of this documentation handoff.
