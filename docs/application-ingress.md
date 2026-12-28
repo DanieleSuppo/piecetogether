@@ -1,6 +1,6 @@
 # Application text ingress v1
 
-**Proposed contract for [#34](https://github.com/DanieleSuppo/piecetogether/issues/34).** No HTTP write endpoint is available at this revision. The [Application State API](application-api.md) still supports only trusted reads. The deployment's existing acquisition worker, identity map, Grounding and retention rules remain authoritative.
+**Delivered in [#34](https://github.com/DanieleSuppo/piecetogether/issues/34).** See [delivery and limitations](issue34-delivery.md) for scoped text acquisition and deterministic local handoff. The separate [State API](application-api.md) remains read-only.
 
 ## Boundary
 
@@ -50,4 +50,4 @@ Validate the [request schema](application-ingress.v1.schema.json) before process
 | Evidence expired under retention policy | Respect the Core's expiry and erasure semantics. Do not reconstruct deleted content from retries. |
 | Durable store unavailable | HTTP 503 without acknowledgement. Retry with the same key. |
 
-These are proposed acquisition outcomes. They confer no read scope, business authorization or delivery proof. Error responses and logs must omit raw content, credentials and private mappings. Use synthetic data for verification. The first implementation excludes file transfer, dynamic provisioning, live provider calls and changes to the selector.
+These are v1 acquisition outcomes. They confer no read scope, business authorization or delivery proof. Error responses and logs must omit raw content, credentials and private mappings. Use synthetic data for verification. The first implementation excludes file transfer, dynamic provisioning, live provider calls and changes to the selector.
