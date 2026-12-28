@@ -20,6 +20,7 @@ from uuid import uuid4
 from . import context, erasure, history, projections, references, retention, view
 from .application import ApplicationConflict, ApplicationDenied, ApplicationScope
 from .application_api import ApplicationApiConfig
+from .ingress import IngressConfig, unique_fields
 from .retention import ExpiryPolicy, RetentionPolicy
 from .artifact_store import ArtifactStore, LocalArtifactStore, StagedContent
 from .contracts import DeclarativeContractProvider, DomainContractProvider
@@ -127,6 +128,7 @@ class Bootstrap:
     media_policy: dict[str, MediaPolicy] = field(default_factory=dict)
     retention: RetentionPolicy = field(default_factory=RetentionPolicy)
     expiry: ExpiryPolicy = field(default_factory=ExpiryPolicy)
+    application_ingress: IngressConfig | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.expiry, retention.ExpiryPolicy):
@@ -173,7 +175,7 @@ class Bootstrap:
             raise ValueError("database must name a persistent file")
         if (
             not isinstance(self.identities, dict)
-            or not self.identities
+            or (not self.identities and self.application_ingress is None)
             or any(
                 not isinstance(identity, str)
                 or not identity.startswith(f'{self.channel}:')
@@ -203,6 +205,14 @@ class Bootstrap:
             for credential in self.application_api.credentials
         ):
             raise ValueError("application API credentials must use configured secret references")
+        if self.application_ingress is not None:
+            if (not isinstance(self.application_ingress, IngressConfig)
+                    or self.channel != 'development' or self.model != 'deterministic'
+                    or self.selection.adapter != 'deterministic'
+                    or any(scope.contract_version != self.contract_version
+                           for scope in self.application_ingress.grants.values())):
+                raise ValueError('application ingress requires local adapters and the active Contract')
+            self.application_ingress.credential(self.secret_references, self.application_api)
         if (self.email is not None and self.email.password_secret_reference is not None
                 and self.email.password_secret_reference not in self.secret_references):
             raise ValueError('SMTP credentials must use configured secret references')
@@ -224,7 +234,7 @@ class Bootstrap:
     @classmethod
     def from_file(cls, path: Path) -> "Bootstrap":
         _load_local_env(path.parent / '.env')
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(), object_pairs_hook=unique_fields)
         allowed = {
             "database",
             "identities",
@@ -239,6 +249,7 @@ class Bootstrap:
             "artifact_store",
             "projection",
             "application_api",
+            "application_ingress",
             "email",
             "imap",
             "telegram",
@@ -311,6 +322,8 @@ class Bootstrap:
                 data['projection'] = projections.ProjectionConfig(**data['projection'])
             except TypeError as error:
                 raise ValueError('invalid projection configuration') from error
+        if 'application_ingress' in data:
+            data['application_ingress'] = IngressConfig.from_dict(data['application_ingress'])
         if 'application_api' in data:
             data['application_api'] = ApplicationApiConfig.from_dict(data['application_api'])
         if 'reference_state' in data:
