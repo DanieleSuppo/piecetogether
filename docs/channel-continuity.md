@@ -16,6 +16,12 @@ A reply requires an inbound trigger, valid destination and fresh permission. Rep
 - Two contexts have similar images. Leave unresolved or ask a short question on the current permitted channel.
 - Use existing Grounding policy and later item-specific evidence. A quoted acceptance, offline generic yes or repeated earlier message cannot establish acceptance. A correction creates a successor requiring fresh exposure and acceptance. Keep unrelated items intact and preserve prior lineage. A late old message cannot silently restore a superseded value.
 
+## Continuity fixture for acceptance
+
+Exercise the existing correction rules as one sequence, not as independent successful turns. Start with two Grounded Claims in the same Context. Receive a correction to only one claim on another verified channel. Before the successor has its own exposure and later accepted Grounding Item, the original claim remains current and the successor is not trusted. After acceptance, the successor is current, the predecessor retains its correction/supersession lineage and evidence (subject to retention policy), and the unrelated claim is unchanged. Redeliver the earlier Communication and then deliver an older quoted statement: neither silently restores the predecessor nor confirms a pending item. Verify the initiating-channel response rule throughout.
+
+Use a fixed supported profile for the P3 check. In the integrated P7 check, repeat the sequence with an approved profile change between turns, using the same Core-owned history. This does not add P7 as a P3 prerequisite. The [P4 read fixture](scoped-knowledge.md#recovery-fixtures) checks the observable projection of these states; P3 does not require the P4 read API to be implemented first.
+
 ## Acceptance
 
 A reference received on one transport can be clarified on another. An ambiguous yes, quoted content, late mail and an unrelated occasion cannot silently ground facts. A receive-only channel never triggers outreach.
