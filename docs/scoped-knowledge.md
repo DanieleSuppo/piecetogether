@@ -16,6 +16,8 @@ A trusted item carries stable item ID, concept, value, context reference, status
 - An expired pending item changes only the pending revision. Refresh without requiring a trusted event.
 - A repeated event ID has one effect. Two different events in the same commit both count. Bind cursors to scope, generation, filters and revisions. On invalidation discard the page and restart from a scoped snapshot. A cross-partition cursor is denied.
 
+For the correction sequence in [P3](channel-continuity.md#continuity-fixture-for-acceptance), compare authorized snapshots before correction, after exposure while the successor is pending, and after its accepted Grounding. While pending, the original Grounded Claim remains current; only the already exposed successor may appear in the authorized pending collection. After acceptance, the successor is current and the predecessor is historical, not a second current value. The unrelated claim remains unchanged. Preserve source and acceptance references independently, the correction/supersession relationship and applicable availability metadata. Verify that an older or replayed Communication does not restore the retired value. These assertions concern the existing Current Trusted View and its permitted history/projections; they do not authorize a new historical-content endpoint or bypass retention, revocation or redaction.
+
 ## Acceptance
 
 A source and confirmation may have different transports. Mixed targets fail closed. No internal proposal, raw mailbox, full transcript or secret leaks. Expired previews cannot be fetched.
